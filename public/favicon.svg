@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect width="64" height="64" rx="14" fill="#2B1B16"/>
+  <path d="M24 14 q3 -3.5 0 -7 M33 14 q3 -3.5 0 -7 M42 15 q3 -3.5 0 -7" stroke="#C69C6D" stroke-width="2.4" fill="none" stroke-linecap="round" opacity="0.85"/>
+  <text x="32" y="45" font-family="Georgia, 'Times New Roman', serif" font-size="21" font-weight="700" fill="#C69C6D" text-anchor="middle" letter-spacing="0.5">7h3</text>
+  <ellipse cx="32" cy="53" rx="9" ry="2.4" fill="#5C3A2E"/>
+</svg>

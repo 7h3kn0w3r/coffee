@@ -1,0 +1,752 @@
+     1→-- ============================================================================
+     2→-- 7h3kn0w3r Coffee — Functions, Triggers & Role Helpers
+     3→-- ----------------------------------------------------------------------------
+     4→-- File    : supabase/functions.sql   (FILE 2 of 3)
+     5→-- Purpose : Role helpers, signup trigger, updated_at triggers, guard triggers
+     6→--           and the security-definer RPCs used by the frontend.
+     7→-- Run in  : Supabase SQL Editor (or `supabase db push` / psql)
+     8→-- Run order:
+     9→--     1) schema.sql      (tables must exist first)
+    10→--     2) functions.sql   (this file)
+    11→--     3) policies.sql    (policies reference the helpers defined here)
+    12→--   Re-running this file is safe (create or replace / drop-if-exists).
+    13→-- Security model:
+    14→--   * Every SECURITY DEFINER function explicitly sets search_path = public and
+    15→--     fully qualifies object references (public.*, auth.*), so it cannot be
+    16→--     hijacked through search_path tricks.
+    17→--   * SECURITY DEFINER RPCs run as the table owner (postgres) and therefore
+    18→--     bypass RLS by design — that is why every RPC re-checks permissions
+    19→--     internally (is_admin()/is_staff()/auth.uid()) instead of relying on RLS.
+    20→--   * EXECUTE is granted to the smallest set of roles that needs it.
+    21→--     Note: is_admin() is executable by `anon` as well — it is referenced by
+    22→--     the "products_public_select" RLS policy which must evaluate under the
+    23→--     guest (anon) role. It only returns a boolean and leaks no data.
+    24→-- ============================================================================
+    25→
+    26→-- ============================================================================
+    27→-- SECTION 1 — ROLE HELPER FUNCTIONS
+    28→-- ----------------------------------------------------------------------------
+    29→-- Used inside RLS policies and RPC guards. SECURITY DEFINER + STABLE so they
+    30→-- are fast, safe to call from policies, and always see the true profile row
+    31→-- regardless of the caller's RLS context.
+    32→-- All three additionally require is_active = true: deactivating a staff
+    33→-- account in the dashboard instantly revokes its elevated privileges.
+    34→-- ============================================================================
+    35→
+    36→-- Is the current user an administrator? -------------------------------
+    37→create or replace function public.is_admin()
+    38→returns boolean
+    39→language sql
+    40→stable
+    41→security definer
+    42→set search_path = public
+    43→as $$
+    44→    select exists (
+    45→        select 1
+    46→        from public.profiles
+    47→        where id = auth.uid()
+    48→          and role = 'admin'
+    49→          and is_active = true
+    50→    );
+    51→$$;
+    52→
+    53→-- Executable by anon + authenticated (needed for RLS policy evaluation
+    54→-- under the anon role, e.g. products_public_select). Boolean only — no leak.
+    55→revoke execute on function public.is_admin() from public;
+    56→grant execute on function public.is_admin() to anon, authenticated;
+    57→
+    58→-- Is the current user staff (barista or admin)? -------------------------
+    59→create or replace function public.is_staff()
+    60→returns boolean
+    61→language sql
+    62→stable
+    63→security definer
+    64→set search_path = public
+    65→as $$
+    66→    select exists (
+    67→        select 1
+    68→        from public.profiles
+    69→        where id = auth.uid()
+    70→          and role in ('barista', 'admin')
+    71→          and is_active = true
+    72→    );
+    73→$$;
+    74→
+    75→revoke execute on function public.is_staff() from public;
+    76→grant execute on function public.is_staff() to authenticated;
+    77→
+    78→-- Is the current user a barista (not admin)? ----------------------------
+    79→-- Used by policies.sql to let baristas toggle product availability while
+    80→-- admins keep full product control.
+    81→create or replace function public.is_barista()
+    82→returns boolean
+    83→language sql
+    84→stable
+    85→security definer
+    86→set search_path = public
+    87→as $$
+    88→    select exists (
+    89→        select 1
+    90→        from public.profiles
+    91→        where id = auth.uid()
+    92→          and role = 'barista'
+    93→          and is_active = true
+    94→    );
+    95→$$;
+    96→
+    97→revoke execute on function public.is_barista() from public;
+    98→grant execute on function public.is_barista() to authenticated;
+    99→
+   100→-- ============================================================================
+   101→-- SECTION 2 — SIGNUP TRIGGER: auth.users -> public.profiles
+   102→-- ----------------------------------------------------------------------------
+   103→-- Registration ALWAYS creates a 'customer'. No code path can register a
+   104→-- barista or admin — those roles can only be granted afterwards by an
+   105→-- administrator (see supabase/SETUP.md, sections 4 and 5).
+   106→-- ============================================================================
+   107→
+   108→create or replace function public.handle_new_user()
+   109→returns trigger
+   110→language plpgsql
+   111→security definer
+   112→set search_path = public
+   113→as $$
+   114→begin
+   115→    insert into public.profiles (id, email, full_name, role)
+   116→    values (
+   117→        new.id,
+   118→        new.email,
+   119→        -- Prefer the full_name supplied at signup; fall back to the local
+   120→        -- part of the email address.
+   121→        coalesce(
+   122→            nullif(new.raw_user_meta_data ->> 'full_name', ''),
+   123→            split_part(new.email, '@', 1)
+   124→        ),
+   125→        'customer'   -- hard-coded: signup can never grant staff roles
+   126→    );
+   127→    return new;
+   128→end;
+   129→$$;
+   130→
+   131→-- NOTE: this trigger function must stay executable by PUBLIC (default) —
+   132→-- it is fired by Supabase Auth (supabase_auth_admin), which is neither
+   133→-- `anon` nor `authenticated`. Do not revoke its EXECUTE privilege.
+   134→
+   135→drop trigger if exists on_auth_user_created on auth.users;
+   136→create trigger on_auth_user_created
+   137→    after insert on auth.users
+   138→    for each row execute function public.handle_new_user();
+   139→
+   140→-- ============================================================================
+   141→-- SECTION 3 — updated_at MAINTENANCE TRIGGER
+   142→-- ----------------------------------------------------------------------------
+   143→-- Keeps orders.updated_at / products.updated_at accurate on every UPDATE,
+   144→-- no matter which path performed it (RPC, direct SQL, dashboard).
+   145→-- ============================================================================
+   146→
+   147→create or replace function public.set_updated_at()
+   148→returns trigger
+   149→language plpgsql
+   150→set search_path = public
+   151→as $$
+   152→begin
+   153→    new.updated_at := now();
+   154→    return new;
+   155→end;
+   156→$$;
+   157→-- Invoker rights are sufficient: it only rewrites NEW row values, so it is
+   158→-- left with the default PUBLIC execute privilege.
+   159→
+   160→drop trigger if exists orders_set_updated_at on public.orders;
+   161→create trigger orders_set_updated_at
+   162→    before update on public.orders
+   163→    for each row execute function public.set_updated_at();
+   164→
+   165→drop trigger if exists products_set_updated_at on public.products;
+   166→create trigger products_set_updated_at
+   167→    before update on public.products
+   168→    for each row execute function public.set_updated_at();
+   169→
+   170→-- ============================================================================
+   171→-- SECTION 4 — GUARD TRIGGERS (defense in depth for RLS)
+   172→-- ----------------------------------------------------------------------------
+   173→-- RLS policies decide WHO may touch a row; these triggers decide WHICH
+   174→-- COLUMNS may change. They are the robust replacement for "compare new vs
+   175→-- old" checks, which RLS WITH CHECK expressions cannot express (they never
+   176→-- see the OLD row).
+   177→-- Both guards only restrict real, signed-in, non-admin users. Sessions with
+   178→-- auth.uid() IS NULL (Supabase SQL Editor / dashboard / service_role) stay
+   179→-- unrestricted — that is what allows administrators to promote staff and
+   180→-- manage the catalogue from the dashboard. See SETUP.md sections 4–5.
+   181→-- ============================================================================
+   182→
+   183→-- profiles: a non-admin may only edit their own full_name. Everything else
+   184→-- (role, is_active, email, id, created_at) is immutable for non-admins.
+   185→create or replace function public.profiles_guard_self_update()
+   186→returns trigger
+   187→language plpgsql
+   188→security definer
+   189→set search_path = public
+   190→as $$
+   191→begin
+   192→    if auth.uid() is not null and not public.is_admin() then
+   193→        if new.id is distinct from old.id then
+   194→            raise exception 'Profile id cannot be changed.';
+   195→        end if;
+   196→        if new.email is distinct from old.email then
+   197→            raise exception 'Email cannot be changed here. Use your authentication settings instead.';
+   198→        end if;
+   199→        if new.role is distinct from old.role then
+   200→            raise exception 'Role changes require an administrator.';
+   201→        end if;
+   202→        if new.is_active is distinct from old.is_active then
+   203→            raise exception 'Account status changes require an administrator.';
+   204→        end if;
+   205→        if new.created_at is distinct from old.created_at then
+   206→            raise exception 'created_at is immutable.';
+   207→        end if;
+   208→    end if;
+   209→    return new;
+   210→end;
+   211→$$;
+   212→
+   213→drop trigger if exists profiles_guard_self_update_trigger on public.profiles;
+   214→create trigger profiles_guard_self_update_trigger
+   215→    before update on public.profiles
+   216→    for each row execute function public.profiles_guard_self_update();
+   217→
+   218→-- products: a barista may ONLY flip is_available (sold-out toggle). Price,
+   219→-- name, category, images, soft delete etc. remain admin-only.
+   220→create or replace function public.products_guard_barista_update()
+   221→returns trigger
+   222→language plpgsql
+   223→security definer
+   224→set search_path = public
+   225→as $$
+   226→begin
+   227→    if auth.uid() is not null and not public.is_admin() then
+   228→        if new.id            is distinct from old.id
+   229→           or new.name        is distinct from old.name
+   230→           or new.description is distinct from old.description
+   231→           or new.price       is distinct from old.price
+   232→           or new.image_url   is distinct from old.image_url
+   233→           or new.category    is distinct from old.category
+   234→           or new.is_active   is distinct from old.is_active
+   235→           or new.created_at  is distinct from old.created_at
+   236→        then
+   237→            raise exception
+   238→                'Baristas may only toggle "is_available". Price, catalog and visibility changes require an administrator.';
+   239→        end if;
+   240→        -- new.updated_at is not compared: it is always overwritten by the
+   241→        -- products_set_updated_at trigger, never by the client.
+   242→    end if;
+   243→    return new;
+   244→end;
+   245→$$;
+   246→
+   247→drop trigger if exists products_guard_barista_update_trigger on public.products;
+   248→create trigger products_guard_barista_update_trigger
+   249→    before update on public.products
+   250→    for each row execute function public.products_guard_barista_update();
+   251→
+   252→-- ============================================================================
+   253→-- SECTION 5 — RPC: create_order(p_items jsonb)
+   254→-- ----------------------------------------------------------------------------
+   255→-- The ONLY sanctioned way to create an order. Atomic (single transaction —
+   256→-- any exception rolls everything back).
+   257→--   * requires a signed-in user with an active profile
+   258→--   * validates the payload (non-empty array of {product_id, quantity})
+   259→--   * locks each product row FOR UPDATE, validates active + not sold out
+   260→--   * snapshots product_name / unit_price from the DATABASE — client-supplied
+   261→--     prices or names are never trusted
+   262→--   * computes subtotals and the order total server-side
+   263→--   * mints a unique human-friendly tracking reference (7H3-XXXXXXXX)
+   264→-- Returns: {"order_id","tracking_ref","total_amount"}
+   265→-- ============================================================================
+   266→
+   267→create or replace function public.create_order(p_items jsonb)
+   268→returns jsonb
+   269→language plpgsql
+   270→security definer
+   271→set search_path = public
+   272→as $$
+   273→declare
+   274→    v_user_id      uuid    := auth.uid();
+   275→    v_profile      public.profiles;
+   276→    v_count        integer;
+   277→    v_index        integer;
+   278→    v_item         jsonb;
+   279→    v_product_id   uuid;
+   280→    v_quantity     integer;
+   281→    v_product      public.products;
+   282→    v_unit_price   numeric(10,2);
+   283→    v_subtotal     numeric(10,2);
+   284→    v_total        numeric(10,2) := 0;
+   285→    v_priced       jsonb   := '[]'::jsonb;   -- validated items, ready to insert
+   286→    v_tracking_ref text;
+   287→    v_order_id     uuid;
+   288→begin
+   289→    ------------------------------------------------------------------
+   290→    -- 1) Authentication & account checks
+   291→    ------------------------------------------------------------------
+   292→    if v_user_id is null then
+   293→        raise exception 'Not authenticated'
+   294→            using hint = 'You must be signed in to place an order.';
+   295→    end if;
+   296→
+   297→    select * into v_profile from public.profiles p where p.id = v_user_id;
+   298→    if not found then
+   299→        raise exception 'Profile not found. Please contact support if this persists.';
+   300→    end if;
+   301→    if not v_profile.is_active then
+   302→        raise exception 'This account has been deactivated and cannot place orders.';
+   303→    end if;
+   304→
+   305→    ------------------------------------------------------------------
+   306→    -- 2) Payload validation
+   307→    ------------------------------------------------------------------
+   308→    if p_items is null or jsonb_typeof(p_items) <> 'array' then
+   309→        raise exception 'Invalid order: "p_items" must be a JSON array of { product_id, quantity } objects.';
+   310→    end if;
+   311→
+   312→    v_count := jsonb_array_length(p_items);
+   313→    if v_count < 1 then
+   314→        raise exception 'Invalid order: at least one item is required.';
+   315→    end if;
+   316→    if v_count > 100 then
+   317→        raise exception 'Invalid order: too many line items (maximum 100).';
+   318→    end if;
+   319→
+   320→    ------------------------------------------------------------------
+   321→    -- 3) Validate every line item and snapshot prices from the database
+   322→    ------------------------------------------------------------------
+   323→    for v_index in 0 .. (v_count - 1) loop
+   324→        v_item := p_items -> v_index;
+   325→
+   326→        -- shape check: must be an object carrying product_id + quantity
+   327→        if v_item is null
+   328→           or jsonb_typeof(v_item) <> 'object'
+   329→           or v_item -> 'product_id' is null
+   330→           or v_item -> 'quantity'  is null
+   331→        then
+   332→            raise exception 'Invalid item at position %: each item must be an object with "product_id" and "quantity".',
+   333→                v_index + 1;
+   334→        end if;
+   335→
+   336→        -- product_id: must be a valid UUID
+   337→        begin
+   338→            v_product_id := (v_item ->> 'product_id')::uuid;
+   339→        exception when invalid_text_representation then
+   340→            raise exception 'Invalid item at position %: "product_id" is not a valid UUID.', v_index + 1;
+   341→        end;
+   342→
+   343→        -- quantity: must be a whole number
+   344→        begin
+   345→            v_quantity := (v_item ->> 'quantity')::integer;
+   346→        exception when invalid_text_representation then
+   347→            raise exception 'Invalid item at position %: "quantity" must be a whole number.', v_index + 1;
+   348→        end;
+   349→        if v_quantity < 1 or v_quantity > 50 then
+   350→            raise exception 'Invalid item at position %: "quantity" must be between 1 and 50 (got %).',
+   351→                v_index + 1, v_quantity;
+   352→        end if;
+   353→
+   354→        -- Lock the product row until commit so the snapshot is consistent
+   355→        -- and two concurrent orders cannot both pass validation.
+   356→        select * into v_product
+   357→        from public.products
+   358→        where id = v_product_id
+   359→        for update;
+   360→
+   361→        if not found then
+   362→            raise exception 'Product at position % does not exist.', v_index + 1;
+   363→        end if;
+   364→        if not v_product.is_active then
+   365→            raise exception 'Product "%" is no longer available.', v_product.name;
+   366→        end if;
+   367→        if not v_product.is_available then
+   368→            raise exception 'Product "%" is currently sold out.', v_product.name;
+   369→        end if;
+   370→
+   371→        -- PRICE SNAPSHOT (from the database, never from the payload).
+   372→        -- Any extra client fields (name, price, ...) are ignored on purpose.
+   373→        v_unit_price := v_product.price;
+   374→        v_subtotal   := v_unit_price * v_quantity;
+   375→        v_total      := v_total + v_subtotal;
+   376→
+   377→        v_priced := v_priced || jsonb_build_array(jsonb_build_object(
+   378→            'product_id',   v_product_id,
+   379→            'product_name', v_product.name,
+   380→            'quantity',     v_quantity,
+   381→            'unit_price',   v_unit_price,
+   382→            'subtotal',     v_subtotal
+   383→        ));
+   384→    end loop;
+   385→
+   386→    ------------------------------------------------------------------
+   387→    -- 4) Mint a unique tracking reference: 7H3-XXXXXXXX (8 hex chars).
+   388→    --    Retries in the (astronomically unlikely) event of a collision.
+   389→    ------------------------------------------------------------------
+   390→    loop
+   391→        v_tracking_ref := '7H3-' || upper(substr(md5(random()::text || clock_timestamp()::text), 1, 8));
+   392→        exit when not exists (select 1 from public.orders o where o.tracking_ref = v_tracking_ref);
+   393→    end loop;
+   394→
+   395→    ------------------------------------------------------------------
+   396→    -- 5) Insert the order, then its (already validated) line items.
+   397→    ------------------------------------------------------------------
+   398→    insert into public.orders (user_id, status, total_amount, tracking_ref)
+   399→    values (v_user_id, 'pending', v_total, v_tracking_ref)
+   400→    returning id into v_order_id;
+   401→
+   402→    for v_index in 0 .. (jsonb_array_length(v_priced) - 1) loop
+   403→        v_item := v_priced -> v_index;
+   404→        insert into public.order_items (order_id, product_id, product_name, quantity, unit_price, subtotal)
+   405→        values (
+   406→            v_order_id,
+   407→            (v_item ->> 'product_id')::uuid,
+   408→            v_item ->> 'product_name',
+   409→            (v_item ->> 'quantity')::integer,
+   410→            (v_item ->> 'unit_price')::numeric,
+   411→            (v_item ->> 'subtotal')::numeric
+   412→        );
+   413→    end loop;
+   414→
+   415→    return jsonb_build_object(
+   416→        'order_id',     v_order_id,
+   417→        'tracking_ref', v_tracking_ref,
+   418→        'total_amount', v_total
+   419→    );
+   420→end;
+   421→$$;
+   422→
+   423→comment on function public.create_order(jsonb) is
+   424→    'Atomically places an order. Prices/names are snapshotted server-side; totals are computed server-side. Authenticated only.';
+   425→
+   426→-- Authenticated only — guests cannot order.
+   427→revoke execute on function public.create_order(jsonb) from public;
+   428→revoke execute on function public.create_order(jsonb) from anon;
+   429→grant execute on function public.create_order(jsonb) to authenticated;
+   430→
+   431→-- ============================================================================
+   432→-- SECTION 6 — RPC: track_order(p_ref text)
+   433→-- ----------------------------------------------------------------------------
+   434→-- Guest-friendly order tracking with a tracking reference only. Safe for the
+   435→-- anon role. Returns ONLY non-sensitive fields — no email, no user id, no
+   436→-- internal order id. Case-insensitive lookup.
+   437→-- Returns SQL NULL when the reference does not match any order (the frontend
+   438→-- treats that as "not found"); blank input raises a friendly exception.
+   439→-- ============================================================================
+   440→
+   441→create or replace function public.track_order(p_ref text)
+   442→returns jsonb
+   443→language plpgsql
+   444→stable
+   445→security definer
+   446→set search_path = public
+   447→as $$
+   448→declare
+   449→    v_order record;
+   450→    v_items jsonb;
+   451→begin
+   452→    if p_ref is null or btrim(p_ref) = '' then
+   453→        raise exception 'Please enter your tracking reference (e.g. 7H3-AB12CD34).';
+   454→    end if;
+   455→
+   456→    -- Case-insensitive lookup on the tracking reference.
+   457→    select o.id,
+   458→           o.tracking_ref,
+   459→           o.status,
+   460→           o.total_amount,
+   461→           o.created_at,
+   462→           o.updated_at,
+   463→           split_part(p.full_name, ' ', 1) as customer_first_name
+   464→      into v_order
+   465→      from public.orders o
+   466→      join public.profiles p on p.id = o.user_id
+   467→     where upper(o.tracking_ref) = upper(btrim(p_ref))
+   468→     limit 1;
+   469→
+   470→    if not found then
+   471→        return null;   -- graceful "not found" — no data leak, no exception
+   472→    end if;
+   473→
+   474→    -- Line items: name + quantity + subtotal only.
+   475→    select coalesce(
+   476→             jsonb_agg(
+   477→                 jsonb_build_object(
+   478→                     'product_name', i.product_name,
+   479→                     'quantity',      i.quantity,
+   480→                     'subtotal',      i.subtotal
+   481→                 ) order by i.product_name, i.id
+   482→             ),
+   483→             '[]'::jsonb
+   484→           )
+   485→      into v_items
+   486→      from public.order_items i
+   487→     where i.order_id = v_order.id;
+   488→
+   489→    return jsonb_build_object(
+   490→        'tracking_ref',        v_order.tracking_ref,
+   491→        'status',              v_order.status,
+   492→        'total_amount',        v_order.total_amount,
+   493→        'created_at',          v_order.created_at,
+   494→        'updated_at',          v_order.updated_at,
+   495→        'items',               v_items,
+   496→        'customer_first_name', v_order.customer_first_name
+   497→    );
+   498→end;
+   499→$$;
+   500→
+   501→comment on function public.track_order(text) is
+   502→    'Guest order tracking by reference. Anon-safe; returns no personal data beyond a first name. Returns NULL when not found.';
+   503→
+   504→-- Explicitly shared with guests (anon) as well as signed-in users.
+   505→revoke execute on function public.track_order(text) from public;
+   506→grant execute on function public.track_order(text) to anon, authenticated;
+   507→
+   508→-- ============================================================================
+   509→-- SECTION 7 — RPC: get_analytics()
+   510→-- ----------------------------------------------------------------------------
+   511→-- Admin-only revenue dashboard. Revenue counts COMPLETED orders only.
+   512→-- Buckets use date_trunc in the database timezone (UTC by default).
+   513→-- Returns:
+   514→--   today    : { orders, revenue, pending, completed, cancelled }   (created today)
+   515→--   daily    : last 7 days      [ { date, orders, revenue } ]
+   516→--   weekly   : last 6 weeks     [ { week_start (Monday), orders, revenue } ]
+   517→--   monthly  : last 6 months    [ { month (YYYY-MM), orders, revenue } ]
+   518→-- ============================================================================
+   519→
+   520→create or replace function public.get_analytics()
+   521→returns jsonb
+   522→language plpgsql
+   523→stable
+   524→security definer
+   525→set search_path = public
+   526→as $$
+   527→declare
+   528→    v_today   jsonb;
+   529→    v_daily   jsonb;
+   530→    v_weekly  jsonb;
+   531→    v_monthly jsonb;
+   532→begin
+   533→    -- Guard: administrators only (RLS is bypassed — this check is the gate).
+   534→    if not public.is_admin() then
+   535→        raise exception 'Admin access required'
+   536→            using hint = 'You must be signed in with an administrator account.';
+   537→    end if;
+   538→
+   539→    ------------------------------------------------------------------
+   540→    -- Today: orders = ALL orders created today (any status).
+   541→    --        revenue = sum(total_amount) of COMPLETED orders created today.
+   542→    ------------------------------------------------------------------
+   543→    select jsonb_build_object(
+   544→               'orders',    count(*),
+   545→               'revenue',   coalesce(sum(o.total_amount) filter (where o.status = 'completed'), 0),
+   546→               'pending',   count(*) filter (where o.status = 'pending'),
+   547→               'completed', count(*) filter (where o.status = 'completed'),
+   548→               'cancelled', count(*) filter (where o.status = 'cancelled')
+   549→           )
+   550→      into v_today
+   551→      from public.orders o
+   552→     where o.created_at >= date_trunc('day', now());
+   553→
+   554→    ------------------------------------------------------------------
+   555→    -- Daily: last 7 days (inclusive of today)
+   556→    ------------------------------------------------------------------
+   557→    with days as (
+   558→        select g::date as day
+   559→          from generate_series(
+   560→                   date_trunc('day', now()) - interval '6 days',
+   561→                   date_trunc('day', now()),
+   562→                   interval '1 day'
+   563→               ) as g
+   564→    ),
+   565→    stats as (
+   566→        select o.created_at::date as day,
+   567→               count(*) as orders,
+   568→               coalesce(sum(o.total_amount) filter (where o.status = 'completed'), 0) as revenue
+   569→          from public.orders o
+   570→         where o.created_at >= date_trunc('day', now()) - interval '6 days'
+   571→         group by o.created_at::date
+   572→    )
+   573→    select coalesce(
+   574→             jsonb_agg(
+   575→                 jsonb_build_object(
+   576→                     'date',    to_char(d.day, 'YYYY-MM-DD'),
+   577→                     'orders',  coalesce(s.orders, 0),
+   578→                     'revenue', coalesce(s.revenue, 0)
+   579→                 ) order by d.day
+   580→             ),
+   581→             '[]'::jsonb
+   582→           )
+   583→      into v_daily
+   584→      from days d left join stats s on s.day = d.day;
+   585→
+   586→    ------------------------------------------------------------------
+   587→    -- Weekly: last 6 ISO weeks (week_start = Monday)
+   588→    ------------------------------------------------------------------
+   589→    with weeks as (
+   590→        select g::date as week_start
+   591→          from generate_series(
+   592→                   date_trunc('week', now()) - interval '5 weeks',
+   593→                   date_trunc('week', now()),
+   594→                   interval '1 week'
+   595→               ) as g
+   596→    ),
+   597→    stats as (
+   598→        select date_trunc('week', o.created_at)::date as week_start,
+   599→               count(*) as orders,
+   600→               coalesce(sum(o.total_amount) filter (where o.status = 'completed'), 0) as revenue
+   601→          from public.orders o
+   602→         where o.created_at >= date_trunc('week', now()) - interval '5 weeks'
+   603→         group by date_trunc('week', o.created_at)::date
+   604→    )
+   605→    select coalesce(
+   606→             jsonb_agg(
+   607→                 jsonb_build_object(
+   608→                     'week_start', to_char(w.week_start, 'YYYY-MM-DD'),
+   609→                     'orders',     coalesce(s.orders, 0),
+   610→                     'revenue',    coalesce(s.revenue, 0)
+   611→                 ) order by w.week_start
+   612→             ),
+   613→             '[]'::jsonb
+   614→           )
+   615→      into v_weekly
+   616→      from weeks w left join stats s on s.week_start = w.week_start;
+   617→
+   618→    ------------------------------------------------------------------
+   619→    -- Monthly: last 6 months (label = YYYY-MM)
+   620→    ------------------------------------------------------------------
+   621→    with months as (
+   622→        select g::date as month_start
+   623→          from generate_series(
+   624→                   date_trunc('month', now()) - interval '5 months',
+   625→                   date_trunc('month', now()),
+   626→                   interval '1 month'
+   627→               ) as g
+   628→    ),
+   629→    stats as (
+   630→        select date_trunc('month', o.created_at)::date as month_start,
+   631→               count(*) as orders,
+   632→               coalesce(sum(o.total_amount) filter (where o.status = 'completed'), 0) as revenue
+   633→          from public.orders o
+   634→         where o.created_at >= date_trunc('month', now()) - interval '5 months'
+   635→         group by date_trunc('month', o.created_at)::date
+   636→    )
+   637→    select coalesce(
+   638→             jsonb_agg(
+   639→                 jsonb_build_object(
+   640→                     'month',  to_char(m.month_start, 'YYYY-MM'),
+   641→                     'orders', coalesce(s.orders, 0),
+   642→                     'revenue', coalesce(s.revenue, 0)
+   643→                 ) order by m.month_start
+   644→             ),
+   645→             '[]'::jsonb
+   646→           )
+   647→      into v_monthly
+   648→      from months m left join stats s on s.month_start = m.month_start;
+   649→
+   650→    return jsonb_build_object(
+   651→        'today',    v_today,
+   652→        'daily',    v_daily,
+   653→        'weekly',   v_weekly,
+   654→        'monthly',  v_monthly
+   655→    );
+   656→end;
+   657→$$;
+   658→
+   659→comment on function public.get_analytics() is
+   660→    'Admin-only analytics. Revenue is summed from COMPLETED orders only. Authenticated only; internal is_admin() guard.';
+   661→
+   662→revoke execute on function public.get_analytics() from public;
+   663→revoke execute on function public.get_analytics() from anon;
+   664→grant execute on function public.get_analytics() to authenticated;
+   665→
+   666→-- ============================================================================
+   667→-- SECTION 8 — RPC: advance_order_status(p_order_id uuid, p_status text)
+   668→-- ----------------------------------------------------------------------------
+   669→-- Staff-only (barista/admin) state machine:
+   670→--     pending   -> preparing | cancelled
+   671→--     preparing -> ready     | cancelled
+   672→--     ready     -> completed | cancelled
+   673→--     completed / cancelled  = terminal (no further transitions)
+   674→-- Customers can never call this (is_staff() guard). Updates only status and
+   675→-- updated_at; totals, items and tracking refs are untouchable from here.
+   676→-- Returns { order_id, status, updated_at }.
+   677→-- ============================================================================
+   678→
+   679→create or replace function public.advance_order_status(p_order_id uuid, p_status text)
+   680→returns jsonb
+   681→language plpgsql
+   682→security definer
+   683→set search_path = public
+   684→as $$
+   685→declare
+   686→    v_current text;
+   687→    v_updated timestamptz;
+   688→begin
+   689→    -- Guard: staff only. Customers are rejected here.
+   690→    if not public.is_staff() then
+   691→        raise exception 'Staff access required'
+   692→            using hint = 'Only baristas and administrators can update order status.';
+   693→    end if;
+   694→
+   695→    if p_order_id is null then
+   696→        raise exception 'Missing order id.';
+   697→    end if;
+   698→    if p_status is null then
+   699→        raise exception 'Missing target status.';
+   700→    end if;
+   701→
+   702→    p_status := lower(btrim(p_status));
+   703→    if p_status not in ('preparing', 'ready', 'completed', 'cancelled') then
+   704→        raise exception 'Invalid target status "%".', p_status
+   705→            using hint = 'Allowed target statuses: preparing, ready, completed, cancelled.';
+   706→    end if;
+   707→
+   708→    -- Lock the row so two baristas cannot race on the same order.
+   709→    select status into v_current
+   710→      from public.orders
+   711→     where id = p_order_id
+   712→       for update;
+   713→
+   714→    if not found then
+   715→        raise exception 'Order % not found.', p_order_id;
+   716→    end if;
+   717→
+   718→    -- Enforce the state machine (completed / cancelled are terminal).
+   719→    if not (
+   720→           (v_current = 'pending'   and p_status in ('preparing', 'cancelled'))
+   721→        or (v_current = 'preparing' and p_status in ('ready',     'cancelled'))
+   722→        or (v_current = 'ready'     and p_status in ('completed', 'cancelled'))
+   723→    ) then
+   724→        raise exception 'Invalid status transition: "%" -> "%" is not allowed.', v_current, p_status
+   725→            using hint = 'pending->preparing|cancelled, preparing->ready|cancelled, ready->completed|cancelled. "completed" and "cancelled" are terminal.';
+   726→    end if;
+   727→
+   728→    update public.orders
+   729→       set status      = p_status,
+   730→           updated_at  = now()      -- also maintained by orders_set_updated_at
+   731→     where id = p_order_id
+   732→    returning updated_at into v_updated;
+   733→
+   734→    return jsonb_build_object(
+   735→        'order_id',   p_order_id,
+   736→        'status',     p_status,
+   737→        'updated_at', v_updated
+   738→    );
+   739→end;
+   740→$$;
+   741→
+   742→comment on function public.advance_order_status(uuid, text) is
+   743→    'Staff-only order state machine: pending->preparing->ready->completed (+ cancel). Enforces valid transitions.';
+   744→
+   745→revoke execute on function public.advance_order_status(uuid, text) from public;
+   746→revoke execute on function public.advance_order_status(uuid, text) from anon;
+   747→grant execute on function public.advance_order_status(uuid, text) to authenticated;
+   748→
+   749→-- ============================================================================
+   750→-- END OF FILE 2 — continue with supabase/policies.sql
+   751→-- ============================================================================
+   752→
