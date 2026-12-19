@@ -96,3 +96,57 @@ export async function PATCH(req: Request, { params }: Ctx) {
     return handleApiError(e);
   }
 }
+
+/**
+ * DELETE /api/orders/[id] — cancel an order.
+ * - customers may cancel their own order while it is still `pending` or `preparing`
+ * - baristas and admins may cancel any order that is not already finished
+ * Cancelling is a status change, not a row delete: the history stays intact.
+ */
+export async function DELETE(req: Request, { params }: Ctx) {
+  try {
+    assertSameOrigin(req);
+    const user = await requireUser();
+    const { id } = await params;
+
+    const order = await db.order.findUnique({ where: { id } });
+    if (!order) return fail(404, "Order not found.");
+
+    const staff = isStaff(user.role);
+    if (!staff && order.userId !== user.id) {
+      return fail(403, "You can only cancel your own orders.");
+    }
+
+    const current = order.status as OrderStatus;
+    if (current === "completed") {
+      return fail(400, "This order is already completed and cannot be cancelled.");
+    }
+    if (current === "cancelled") {
+      return fail(400, "This order is already cancelled.");
+    }
+    if (!staff && !["pending", "preparing"].includes(current)) {
+      return fail(400, "This order is already being handed over. Please ask a barista.");
+    }
+    if (!STATUS_TRANSITIONS[current].includes("cancelled")) {
+      return fail(400, `Cannot cancel an order that is "${current}".`);
+    }
+
+    const updated = await db.order.update({
+      where: { id },
+      data: { status: "cancelled" },
+    });
+
+    return ok({
+      order: {
+        id: updated.id,
+        status: updated.status,
+        totalAmount: updated.totalAmount,
+        trackingRef: updated.trackingRef,
+        createdAt: updated.createdAt.toISOString(),
+        updatedAt: updated.updatedAt.toISOString(),
+      },
+    });
+  } catch (e) {
+    return handleApiError(e);
+  }
+}
