@@ -1,0 +1,701 @@
+openapi: 3.0.3
+info:
+  title: 7h3kn0w3r Coffee - Management System API
+  version: 1.0.0
+  description: |
+    REST API for the 7h3kn0w3r Coffee Management System.
+
+    Three roles: **customer**, **barista**, **admin**.
+    Authentication is a signed **session cookie** (`know3r_session`, httpOnly).
+    Call `POST /api/auth/login` first; the browser (or a client with a cookie jar)
+    sends the cookie on every later request.
+
+    All errors share one shape: `{ "error": "message", "code": "OPTIONAL_CODE" }`.
+
+servers:
+  - url: http://localhost:3000
+    description: Local development
+
+tags:
+  - name: Auth
+  - name: Products
+  - name: Orders
+  - name: Admin
+  - name: System
+
+paths:
+  /api:
+    get:
+      tags: [System]
+      summary: Service health check
+      responses:
+        '200':
+          description: Service is up
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+                  service: { type: string, example: 7h3kn0w3r-coffee-api }
+                  version: { type: string, example: 1.0.0 }
+                  time: { type: string, format: date-time }
+
+  /api/auth/register:
+    post:
+      tags: [Auth]
+      summary: Create a customer account
+      description: Always creates a `customer`. Roles are assigned by admins only.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegisterInput' }
+      responses:
+        '200':
+          description: Account created and session started
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409':
+          description: Email already registered
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /api/auth/login:
+    post:
+      tags: [Auth]
+      summary: Sign in and start a session
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginInput' }
+      responses:
+        '200':
+          description: Signed in
+          headers:
+            Set-Cookie:
+              schema: { type: string }
+              description: know3r_session=<token>; HttpOnly; SameSite=Lax
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401':
+          description: Incorrect email or password
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '403':
+          description: Account deactivated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429':
+          description: Too many sign-in attempts (10 per IP / 5 per account per 5 minutes)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /api/auth/me:
+    get:
+      tags: [Auth]
+      summary: Current session user
+      security: [{ cookieAuth: [] }]
+      responses:
+        '200':
+          description: Current user, or null when signed out
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user:
+                    allOf:
+                      - $ref: '#/components/schemas/User'
+                    nullable: true
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/auth/logout:
+    post:
+      tags: [Auth]
+      summary: Destroy the session and clear the cookie
+      security: [{ cookieAuth: [] }]
+      responses:
+        '200':
+          description: Signed out
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean, example: true }
+
+  /api/auth/password:
+    post:
+      tags: [Auth]
+      summary: Change your own password
+      description: |
+        Verifies the current password, stores a new hash, and destroys every other
+        session for this account. The session making the call stays valid.
+        Throttled to 5 attempts per 5 minutes.
+      security: [{ cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChangePasswordInput' }
+      responses:
+        '200':
+          description: Password changed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean, example: true }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401':
+          description: Current password is wrong, or no session
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429':
+          description: Too many password changes
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /api/products:
+    get:
+      tags: [Products]
+      summary: List products
+      description: Public catalog. Inactive products are only visible to staff when `all=1` is passed.
+      parameters:
+        - { name: category, in: query, schema: { type: string }, description: Filter by category, e.g. Latte }
+        - { name: search, in: query, schema: { type: string }, description: Match on name or description }
+        - { name: all, in: query, schema: { type: string, enum: ['1'] }, description: Include inactive products (staff only) }
+      responses:
+        '200':
+          description: Product list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  products:
+                    type: array
+                    items: { $ref: '#/components/schemas/Product' }
+    post:
+      tags: [Products]
+      summary: Create a product (admin)
+      security: [{ cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProductInput' }
+      responses:
+        '200':
+          description: Product created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  product: { $ref: '#/components/schemas/Product' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /api/products/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      tags: [Products]
+      summary: Get one product
+      description: Inactive products return 404 unless the caller is staff.
+      responses:
+        '200':
+          description: Product
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  product: { $ref: '#/components/schemas/Product' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Products]
+      summary: Update a product (admin)
+      security: [{ cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProductPatch' }
+      responses:
+        '200':
+          description: Updated product
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  product: { $ref: '#/components/schemas/Product' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Products]
+      summary: Deactivate a product (admin)
+      description: Soft delete - sets `isActive=false`, the row is kept.
+      security: [{ cookieAuth: [] }]
+      responses:
+        '200':
+          description: Product deactivated
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/orders:
+    get:
+      tags: [Orders]
+      summary: List orders
+      description: Customers get their own orders. Baristas and admins get all orders.
+      security: [{ cookieAuth: [] }]
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [pending, preparing, ready, completed, cancelled, all] } }
+        - { name: from, in: query, schema: { type: string, format: date }, description: created on or after (YYYY-MM-DD) }
+        - { name: to, in: query, schema: { type: string, format: date }, description: created on or before (YYYY-MM-DD) }
+      responses:
+        '200':
+          description: Order list (max 200, newest first)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  orders:
+                    type: array
+                    items: { $ref: '#/components/schemas/Order' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Orders]
+      summary: Place an order
+      description: |
+        Prices and totals are always recomputed on the server from the database;
+        the client only sends product ids and quantities.
+        Identical carts submitted within 20 seconds are rejected with code `DUPLICATE_ORDER`.
+      security: [{ cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateOrderInput' }
+      responses:
+        '200':
+          description: Order created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  order: { $ref: '#/components/schemas/Order' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409':
+          description: Duplicate submission
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422':
+          description: A product is unavailable, inactive or over the per-item limit
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /api/orders/track:
+    post:
+      tags: [Orders]
+      summary: Track an order by reference (public)
+      description: Guest-friendly. Returns status, items, total and the customer's first name only.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TrackInput' }
+      responses:
+        '200':
+          description: Order status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  order: { $ref: '#/components/schemas/TrackedOrder' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/orders/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      tags: [Orders]
+      summary: Get one order
+      description: Customers can only read their own orders; staff can read any.
+      security: [{ cookieAuth: [] }]
+      responses:
+        '200':
+          description: Order
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  order: { $ref: '#/components/schemas/Order' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Orders]
+      summary: Change order status (barista or admin)
+      description: |
+        Enforces the lifecycle:
+        `pending -> preparing -> ready -> completed`, and `cancelled` from any non-terminal state.
+      security: [{ cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StatusPatch' }
+      responses:
+        '200':
+          description: Updated order
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  order: { $ref: '#/components/schemas/Order' }
+        '400':
+          description: Illegal transition
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Orders]
+      summary: Cancel an order
+      description: |
+        Cancelling is a status change, not a row delete - the history stays intact.
+        Customers may cancel their own order while it is `pending` or `preparing`.
+        Baristas and admins may cancel any order that is not already finished.
+      security: [{ cookieAuth: [] }]
+      responses:
+        '200':
+          description: Order cancelled
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  order: { $ref: '#/components/schemas/Order' }
+        '400':
+          description: The order can no longer be cancelled
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/admin/analytics:
+    get:
+      tags: [Admin]
+      summary: Sales analytics (admin)
+      description: Revenue counts completed orders only. `tzOffset` is the browser's `getTimezoneOffset()` so "today" matches the viewer's local day.
+      security: [{ cookieAuth: [] }]
+      parameters:
+        - { name: tzOffset, in: query, schema: { type: integer, example: -120 } }
+      responses:
+        '200':
+          description: Today, last 7 days, monthly totals
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Analytics' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /api/admin/users:
+    get:
+      tags: [Admin]
+      summary: List accounts (admin)
+      security: [{ cookieAuth: [] }]
+      responses:
+        '200':
+          description: All profiles with their order counts
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  users:
+                    type: array
+                    items: { $ref: '#/components/schemas/AdminUser' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /api/admin/users/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    patch:
+      tags: [Admin]
+      summary: Change a role or deactivate an account (admin)
+      description: |
+        Guards: an admin cannot change their own role or deactivate themselves,
+        and the last active admin cannot be demoted or deactivated.
+        Deactivating a user deletes all of their sessions immediately.
+      security: [{ cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdminUserPatch' }
+      responses:
+        '200':
+          description: Updated account
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: '#/components/schemas/AdminUser' }
+        '400':
+          description: Guard rejected the change
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+components:
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: know3r_session
+      description: Session cookie set by POST /api/auth/login (httpOnly, SameSite=Lax).
+
+  responses:
+    BadRequest:
+      description: Validation failed
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Unauthorized:
+      description: No valid session
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Forbidden:
+      description: Wrong role
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: Not found
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+
+  schemas:
+    Error:
+      type: object
+      properties:
+        error: { type: string, example: Incorrect email or password. }
+        code: { type: string, nullable: true, example: DUPLICATE_ORDER }
+
+    User:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string, format: email }
+        fullName: { type: string }
+        role: { type: string, enum: [customer, barista, admin] }
+        isActive: { type: boolean }
+        createdAt: { type: string, format: date-time }
+
+    AdminUser:
+      allOf:
+        - $ref: '#/components/schemas/User'
+        - type: object
+          properties:
+            orderCount: { type: integer }
+
+    AuthResponse:
+      type: object
+      properties:
+        user: { $ref: '#/components/schemas/User' }
+
+    RegisterInput:
+      type: object
+      required: [fullName, email, password]
+      properties:
+        fullName: { type: string, minLength: 2, maxLength: 100, example: Mostafa Mahmoud }
+        email: { type: string, format: email, example: newuser@7h3kn0w3r.coffee }
+        password: { type: string, minLength: 8, maxLength: 100, example: Pass#12345 }
+
+    LoginInput:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email, example: customer@7h3kn0w3r.coffee }
+        password: { type: string, example: 'Customer#12345' }
+
+    Product:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: string }
+        price: { type: number, format: float }
+        imageUrl: { type: string }
+        category: { type: string }
+        isAvailable: { type: boolean }
+        isActive: { type: boolean }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    ProductInput:
+      type: object
+      required: [name, price]
+      properties:
+        name: { type: string, minLength: 2, maxLength: 120 }
+        description: { type: string, maxLength: 600, default: '' }
+        price: { type: number, minimum: 0.1, maximum: 10000 }
+        imageUrl: { type: string, maxLength: 500, default: '' }
+        category: { type: string, minLength: 2, maxLength: 40, default: Specialty }
+        isAvailable: { type: boolean, default: true }
+
+    ProductPatch:
+      type: object
+      description: Every field optional - only the supplied fields are updated.
+      properties:
+        name: { type: string, minLength: 2, maxLength: 120 }
+        description: { type: string, maxLength: 600 }
+        price: { type: number, minimum: 0.1, maximum: 10000 }
+        imageUrl: { type: string, maxLength: 500 }
+        category: { type: string, minLength: 2, maxLength: 40 }
+        isAvailable: { type: boolean }
+
+    OrderItem:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        productId: { type: string, format: uuid, nullable: true }
+        productName: { type: string }
+        quantity: { type: integer }
+        unitPrice: { type: number, description: Price snapshot taken when the order was placed }
+        subtotal: { type: number }
+
+    Order:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        status: { type: string, enum: [pending, preparing, ready, completed, cancelled] }
+        totalAmount: { type: number }
+        trackingRef: { type: string, example: KC7F2M9Q }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        customerName: { type: string }
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/OrderItem' }
+
+    TrackedOrder:
+      type: object
+      properties:
+        trackingRef: { type: string }
+        status: { type: string, enum: [pending, preparing, ready, completed, cancelled] }
+        totalAmount: { type: number }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        customerFirstName: { type: string }
+        items:
+          type: array
+          items:
+            type: object
+            properties:
+              productName: { type: string }
+              quantity: { type: integer }
+              subtotal: { type: number }
+
+    CreateOrderInput:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          minItems: 1
+          maxItems: 30
+          items:
+            type: object
+            required: [productId, quantity]
+            properties:
+              productId: { type: string, format: uuid }
+              quantity: { type: integer, minimum: 1, maximum: 50 }
+
+    ChangePasswordInput:
+      type: object
+      required: [currentPassword, newPassword]
+      properties:
+        currentPassword: { type: string, example: 'Customer#12345' }
+        newPassword: { type: string, minLength: 8, maxLength: 100, example: 'NewPass#67890' }
+
+    StatusPatch:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [pending, preparing, ready, completed, cancelled] }
+
+    TrackInput:
+      type: object
+      required: [reference]
+      properties:
+        reference: { type: string, minLength: 6, maxLength: 24, example: KC7F2M9Q }
+
+    AdminUserPatch:
+      type: object
+      properties:
+        role: { type: string, enum: [customer, barista, admin] }
+        isActive: { type: boolean }
+
+    Analytics:
+      type: object
+      properties:
+        today:
+          type: object
+          properties:
+            orders: { type: integer }
+            revenue: { type: number, description: Completed orders only }
+            pending: { type: integer }
+            completed: { type: integer }
+            cancelled: { type: integer }
+        daily:
+          type: array
+          description: Last 7 days
+          items:
+            type: object
+            properties:
+              date: { type: string, example: '2026-12-18' }
+              orders: { type: integer }
+              revenue: { type: number }
+        monthly:
+          type: array
+          items:
+            type: object
+            properties:
+              month: { type: string, example: '2026-12' }
+              orders: { type: integer }
+              revenue: { type: number }

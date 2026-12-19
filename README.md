@@ -243,3 +243,35 @@ supabase/                   # schema.sql, functions.sql, policies.sql, SETUP.md
 - Product photography and section imagery were AI-generated in a consistent premium/artisan style.
 
 © 7h3kn0w3r Coffee — brewed with curiosity.
+
+---
+
+## API documentation (Swagger / OpenAPI 3.0)
+
+The full API is described in `docs/openapi.yaml` — 14 paths, 20 operations, 18 schemas,
+written against the actual route handlers.
+
+To browse it:
+
+1. **Swagger UI in the browser** — open `docs/swagger.html`. It renders the same spec with
+   no build step.
+2. **Swagger Editor** — paste `docs/openapi.yaml` into <https://editor.swagger.io>.
+
+Authentication is a session cookie (`know3r_session`, httpOnly, SameSite=Lax). Call
+`POST /api/auth/login` first; a client with a cookie jar (or the browser) carries it
+automatically. There is no bearer token.
+
+## What changed in this revision
+
+| Area | Change |
+|---|---|
+| `GET /api` | Was a leftover `{"message":"Hello, world!"}` placeholder. Now a real health check returning `status`, `service`, `version` and the server time. |
+| `POST /api/auth/login` | Added rate limiting: 10 attempts per IP and 5 per account per 5 minutes, returning `429 RATE_LIMITED`. A successful sign-in clears the account's failure budget. |
+| `POST /api/auth/password` | **New.** Change your own password; verifies the current one and destroys every other session for the account. |
+| `DELETE /api/orders/{id}` | **New.** Customers can cancel their own order while it is `pending` or `preparing`; staff can cancel any order that is not finished. Cancelling is a status change, so history is kept. |
+| `src/lib/rate-limit.ts` | **New.** Dependency-free fixed-window limiter (process-local Map). |
+| `tsconfig.json` | Excludes `examples/` so `tsc --noEmit` is clean — those sample files import `socket.io`, which is not a project dependency. |
+| `docs/` | **New.** OpenAPI 3.0 spec plus a self-contained Swagger UI page. |
+| `.env` | Was pointing at a machine-specific absolute path (`file:/home/z/my-project/db/custom.db`). Now a relative path, so the project runs from any folder. Added `.env.example`. |
+
+`npx tsc --noEmit` passes with no errors.
