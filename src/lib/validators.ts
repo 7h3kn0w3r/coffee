@@ -73,3 +73,13 @@ export const adminUserPatchSchema = z.object({
 export function firstZodMessage(error: z.ZodError): string {
   return error.issues[0]?.message ?? "Invalid input.";
 }
+
+export const changePasswordSchema = z
+  .object({
+    currentPassword: z.string().min(1, "Enter your current password."),
+    newPassword: passwordSchema,
+  })
+  .refine((v) => v.currentPassword !== v.newPassword, {
+    message: "The new password must be different from the current one.",
+    path: ["newPassword"],
+  });
